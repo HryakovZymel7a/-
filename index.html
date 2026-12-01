@@ -2470,6 +2470,8 @@ let lastSaveAt = 0;
 const WEATHER_PERIOD_MS = 10 * 60 * 1000; // 10 минут реального времени на период погоды (не сбрасывается перезагрузкой!)
 const JANUARY_FROST_PREP_MS = 31 * 24 * 60 * 60 * 1000; // 31 день реального времени до январских морозов
 const WALK_MAX_DURATION_MS = 30 * 60 * 1000; // 30 минут реального времени на прогулку хряков во дворе
+const BARN_WARMUP_BASE_MS = 15 * 60 * 1000; // 15 минут полного обогрева в сарае (при 0% утепления)
+const BARN_WARMUP_MIN_MS = 5 * 60 * 1000; // 5 минут полного обогрева при 100% утеплении стен
 
 const WEATHER_TYPES = {
  clear: {
@@ -2570,6 +2572,8 @@ let state = {
  yardSnow: 20,
  boarsOutside: true,
  walkStartTimeMs: 0,
+ walkRemainingAtBarnEnterMs: WALK_MAX_DURATION_MS,
+ barnEnterTimeMs: 0,
  barnInsulation: 20,
  januaryFrostDeadlineMs: 0,
  lastWeatherTickMs: 0,
@@ -2829,11 +2833,40 @@ function isJanuaryFrostActive() {
  return state.januaryFrostDeadlineMs > 0 && Date.now() >= state.januaryFrostDeadlineMs;
 }
 
+function getFullWarmupDurationMs() {
+ const insulPct = Math.max(0, Math.min(100, state.barnInsulation || 0));
+ return Math.round(BARN_WARMUP_BASE_MS - (BARN_WARMUP_BASE_MS - BARN_WARMUP_MIN_MS) * (insulPct / 100));
+}
+
 function getWalkRemainingMs() {
- if (!state.boarsOutside) return WALK_MAX_DURATION_MS;
- if (!state.walkStartTimeMs || state.walkStartTimeMs <= 0) return WALK_MAX_DURATION_MS;
+ if (state.boarsOutside) {
+ const baseReserve = (typeof state.walkRemainingAtBarnEnterMs === 'number' && !isNaN(state.walkRemainingAtBarnEnterMs))
+ ? Math.max(0, Math.min(WALK_MAX_DURATION_MS, state.walkRemainingAtBarnEnterMs))
+ : WALK_MAX_DURATION_MS;
+ if (!state.walkStartTimeMs || state.walkStartTimeMs <= 0) return baseReserve;
  const elapsed = Math.max(0, Date.now() - state.walkStartTimeMs);
- return Math.max(0, WALK_MAX_DURATION_MS - elapsed);
+ return Math.max(0, baseReserve - elapsed);
+ }
+ const savedRem = (typeof state.walkRemainingAtBarnEnterMs === 'number' && !isNaN(state.walkRemainingAtBarnEnterMs))
+ ? Math.max(0, Math.min(WALK_MAX_DURATION_MS, state.walkRemainingAtBarnEnterMs))
+ : WALK_MAX_DURATION_MS;
+ if (savedRem >= WALK_MAX_DURATION_MS || !state.barnEnterTimeMs || state.barnEnterTimeMs <= 0) {
+ return WALK_MAX_DURATION_MS;
+ }
+ const fullWarmupMs = Math.max(1000, getFullWarmupDurationMs());
+ const recoveryRatio = WALK_MAX_DURATION_MS / fullWarmupMs;
+ const elapsedInBarn = Math.max(0, Date.now() - state.barnEnterTimeMs);
+ return Math.min(WALK_MAX_DURATION_MS, savedRem + elapsedInBarn * recoveryRatio);
+}
+
+function getBarnWarmupRemainingMs() {
+ if (state.boarsOutside) return 0;
+ const curWalkReserve = getWalkRemainingMs();
+ const missingWalkMs = Math.max(0, WALK_MAX_DURATION_MS - curWalkReserve);
+ if (missingWalkMs <= 0) return 0;
+ const fullWarmupMs = Math.max(1000, getFullWarmupDurationMs());
+ const recoveryRatio = WALK_MAX_DURATION_MS / fullWarmupMs;
+ return Math.max(0, Math.ceil(missingWalkMs / recoveryRatio));
 }
 
 function areBoarsOutsideInYard() {
@@ -3077,7 +3110,13 @@ function loadGame() {
  if (typeof state.roofSnow !== 'number' || isNaN(state.roofSnow)) state.roofSnow = 34;
  if (typeof state.yardSnow !== 'number' || isNaN(state.yardSnow)) state.yardSnow = 20;
  if (typeof state.boarsOutside !== 'boolean') state.boarsOutside = true;
- if (typeof state.walkStartTimeMs !== 'number' || state.walkStartTimeMs <= 0) {
+ if (typeof state.walkRemainingAtBarnEnterMs !== 'number' || isNaN(state.walkRemainingAtBarnEnterMs)) {
+ state.walkRemainingAtBarnEnterMs = WALK_MAX_DURATION_MS;
+ }
+ if (typeof state.barnEnterTimeMs !== 'number' || isNaN(state.barnEnterTimeMs)) {
+ state.barnEnterTimeMs = 0;
+ }
+ if (state.boarsOutside && (typeof state.walkStartTimeMs !== 'number' || state.walkStartTimeMs <= 0)) {
  state.walkStartTimeMs = Date.now();
  }
  if (typeof state.barnInsulation !== 'number' || isNaN(state.barnInsulation)) state.barnInsulation = 20;
@@ -5581,9 +5620,11 @@ function drawPenAndBoars() {
  const weatherAllowsWalk = curW.canWalkYard;
  const boarsOutsideInYard = areBoarsOutsideInYard();
  const walkRemMs = getWalkRemainingMs();
+ const warmupRemMs = getBarnWarmupRemainingMs();
+ const isWarmingUp = !state.boarsOutside && warmupRemMs > 0;
  const isFreezing = areBoarsFreezingOutside();
 
- const badgeW = 246;
+ const badgeW = 254;
  const badgeH = 32;
  const bxBadge = x + w / 2 - badgeW / 2;
  const byBadge = y - 20;
@@ -5593,11 +5634,13 @@ function drawPenAndBoars() {
  isFreezing ? '#8c261b' : '#59361c'
  );
  const badgeLabel = !state.boarsOutside
- ? `В САРАЕ: ${state.boars.length}/${getMaxHerdCapacity()} (Тепло 🏠)`
+ ? (isWarmingUp
+ ? `🔥 ГРЕЮТСЯ В САРАЕ: ${formatRealDuration(warmupRemMs)}`
+ : `В САРАЕ: ${state.boars.length}/${getMaxHerdCapacity()} (Согрелись 🏠)`)
  : (isFreezing
  ? `🥶 ЗАМЁРЗЛИ! ЗАГОНИ В САРАЙ!`
  : `ПРОГУЛКА (${state.boars.length}/${getMaxHerdCapacity()}): ${formatRealDuration(walkRemMs)}`);
- drawOutlinedText(badgeLabel, x + w / 2, byBadge + badgeH / 2 + 1, 11.5, isFreezing ? '#ff8787' : '#ffd541', 'center', 2.2);
+ drawOutlinedText(badgeLabel, x + w / 2, byBadge + badgeH / 2 + 1, 11.2, isFreezing ? '#ff8787' : (isWarmingUp ? '#ff9f43' : '#ffd541'), 'center', 2.2);
 
  // Кнопка на загоне: «Загнать в сарай» / «Выпустить гулять»
  const hbRect = getHerdBarnWorldRect();
@@ -5610,24 +5653,31 @@ function drawPenAndBoars() {
  );
  drawOutlinedText(isFreezing ? '🥶 Загнать в сарай!' : '🏠 Загнать в сарай', hbRect.x + hbRect.w / 2, hbRect.y + hbRect.h / 2 + 1, 11.5, '#ffffff', 'center', 2.6);
  } else {
- const canGoOut = !yardBlockedBySnow && weatherAllowsWalk;
+ const canGoOut = !isWarmingUp && !yardBlockedBySnow && weatherAllowsWalk;
  drawCartoonButton(
  ctx, hbRect.x, hbRect.y, hbRect.w, hbRect.h, 10,
  canGoOut ? '#578a39' : '#7d6b5d',
  canGoOut ? '#3f6927' : '#5e4f44',
  false
  );
- drawOutlinedText(canGoOut ? '❄️ Выпустить (30м)' : '❄️ Ждём погоду/уборку', hbRect.x + hbRect.w / 2, hbRect.y + hbRect.h / 2 + 1, 11, '#ffffff', 'center', 2.6);
+ const btnLabel = isWarmingUp
+ ? `🔥 Греются (${formatRealDuration(warmupRemMs)})`
+ : (canGoOut ? '❄️ Выпустить (30м)' : '❄️ Ждём погоду/уборку');
+ drawOutlinedText(btnLabel, hbRect.x + hbRect.w / 2, hbRect.y + hbRect.h / 2 + 1, 10.8, '#ffffff', 'center', 2.6);
  }
 
  if (!boarsOutsideInYard) {
  const reasonTxt = !state.boarsOutside
- ? `🏠 Хряки отдыхают и греются в тёплом сарае`
+ ? (isWarmingUp
+ ? `🔥 Хряки отогреваются у печки (осталось ${formatRealDuration(warmupRemMs)})`
+ : `🏠 Хряки полностью согрелись и готовы к прогулке!`)
  : (yardBlockedBySnow
  ? `❄️ Двор в сугробах (${yardPct}%) — расчисти лопатой!`
  : `${curW.icon} ${curW.name} (${curW.tempC}°C) — хряки пережидают непогоду в сарае`);
  const subTxt = !state.boarsOutside
- ? `Нажми «Выпустить (30м)» сверху, когда захочешь выпустить хряков`
+ ? (isWarmingUp
+ ? `Утепление стен ускоряет обогрев с 15 до 5 мин (сейчас ${Math.round(getFullWarmupDurationMs() / 60000)} мин)`
+ : `Нажми «Выпустить (30м)» сверху, чтобы выпустить хряков во двор`)
  : `Нажми «Лопата» или на сугроб, чтобы расчистить двор`;
  drawWoodenPlaque(ctx, x + w / 2 - 205, y + h / 2 - 24, 410, 48, yardBlockedBySnow ? '#fad7d2' : '#e6f2fa', yardBlockedBySnow ? '#8c261b' : '#2b5876');
  drawOutlinedText(reasonTxt, x + w / 2, y + h / 2 - 6, 12, '#ffd541', 'center', 2.2);
@@ -7789,13 +7839,27 @@ function handleSingleTap(sx, sy) {
  const yardPct = Math.round(state.yardSnow || 0);
  const curW = getCurrentAndForecastWeather().current;
  if (state.boarsOutside) {
+ const remWalk = getWalkRemainingMs();
  state.boarsOutside = false;
+ state.walkRemainingAtBarnEnterMs = remWalk;
+ state.barnEnterTimeMs = remWalk < WALK_MAX_DURATION_MS ? Date.now() : 0;
  state.walkStartTimeMs = 0;
+ const warmRem = getBarnWarmupRemainingMs();
  SoundManager.oink(1.0);
  triggerHaptic('success');
- spawnFloatingText(WORLD.penRect.x + WORLD.penRect.w / 2, WORLD.penRect.y + 30, 'Хряки загнаны в тёплый сарай! 🏠', '#74ff52');
+ const warmMsg = warmRem > 0
+ ? `Хряки в сарае! Обогрев займёт ${formatRealDuration(warmRem)} 🔥`
+ : 'Хряки загнаны в тёплый сарай! 🏠';
+ spawnFloatingText(WORLD.penRect.x + WORLD.penRect.w / 2, WORLD.penRect.y + 30, warmMsg, '#74ff52');
  saveGame(true);
  } else {
+ const warmRem = getBarnWarmupRemainingMs();
+ if (warmRem > 0) {
+ SoundManager.uiClick();
+ triggerHaptic('light');
+ spawnFloatingText(WORLD.penRect.x + WORLD.penRect.w / 2, WORLD.penRect.y + 30, `🔥 Хряки ещё греются в сарае (${formatRealDuration(warmRem)})!`, '#ff9f43');
+ return;
+ }
  if (yardPct >= 45) {
  SoundManager.uiClick();
  spawnFloatingText(WORLD.penRect.x + WORLD.penRect.w / 2, WORLD.penRect.y + 30, 'Сначала расчистите сугробы во дворе лопатой! ❄️', '#ff6b6b');
@@ -7807,6 +7871,8 @@ function handleSingleTap(sx, sy) {
  return;
  }
  state.boarsOutside = true;
+ state.walkRemainingAtBarnEnterMs = WALK_MAX_DURATION_MS;
+ state.barnEnterTimeMs = 0;
  state.walkStartTimeMs = Date.now();
  SoundManager.oink(1.15);
  triggerHaptic('success');
@@ -11009,13 +11075,19 @@ function renderInsulationModal() {
  btn.disabled = !canAfford;
  btn.onclick = () => {
  if (state.coins >= price && state.logs >= logsReq && (state.barnInsulation || 0) < 100) {
+ if (!state.boarsOutside) {
+ const curRes = getWalkRemainingMs();
+ state.walkRemainingAtBarnEnterMs = curRes;
+ state.barnEnterTimeMs = curRes < WALK_MAX_DURATION_MS ? Date.now() : 0;
+ }
  state.coins -= price;
  state.logs -= logsReq;
  state.barnInsulation = Math.min(100, (state.barnInsulation || 0) + 10);
+ const fullWarmMin = Math.round(getFullWarmupDurationMs() / 60000);
  saveGame(true);
  SoundManager.purchase();
  triggerHaptic('success');
- showPixelToast(`🧱 Стены сарая утеплены до ${state.barnInsulation}%!`, 'success', 'insulation');
+ showPixelToast(`🧱 Стены утеплены до ${state.barnInsulation}%! Полный обогрев теперь ${fullWarmMin} мин.`, 'success', 'insulation');
  renderInsulationModal();
  }
  };
@@ -11025,14 +11097,23 @@ function renderInsulationModal() {
  insulationBody.appendChild(upgCard);
  }
 
- // Карточка контроля прогулки хряков (30 мин реального времени)
+ // Карточка контроля прогулки (30 мин) и обогрева хряков в сарае (15 мин -> 5 мин при 100% утеплении)
  const walkCard = document.createElement('div');
  const isFreezing = areBoarsFreezingOutside();
  const walkRem = getWalkRemainingMs();
+ const warmRem = getBarnWarmupRemainingMs();
+ const fullWarmMin = Math.round(getFullWarmupDurationMs() / 60000);
  walkCard.className = isFreezing ? 'alert-frost-banner' : 'forecast-panel';
+ const statusHtml = !state.boarsOutside
+ ? (warmRem > 0
+ ? `🔥 Хряки отогреваются в сарае. До выхода на прогулку: <b>${formatRealDuration(warmRem)}</b> (полный цикл: ${fullWarmMin} мин при ${insul}% утепления).`
+ : `🏠 Хряки полностью согрелись и готовы гулять 30 минут!`)
+ : (isFreezing
+ ? '🥶 <b>30 минут вышли! Хряки мёрзнут на улице</b> (-35% к доходу) — загоните их в сарай!'
+ : `❄️ Хряки гуляют во дворе. Осталось времени: <b>${formatRealDuration(walkRem)}</b>`);
  walkCard.innerHTML = `
- <div style="font-size:14px;margin-bottom:4px">⏱️ <b>Прогулка хряков во дворе (лимит 30 мин):</b></div>
- <div>${!state.boarsOutside ? '🏠 Сейчас все хряки греются внутри тёплого сарая.' : (isFreezing ? '🥶 <b>30 минут вышли! Хряки мёрзнут на улице</b> (-35% к доходу) — загоните их в сарай!' : `❄️ Хряки гуляют без одежды. Осталось времени: <b>${formatRealDuration(walkRem)}</b>`)}</div>
+ <div style="font-size:14px;margin-bottom:4px">⏱️ <b>Прогулка (30 мин) и обогрев в сарае (${fullWarmMin} мин):</b></div>
+ <div>${statusHtml}</div>
  `;
  insulationBody.appendChild(walkCard);
 
@@ -11042,20 +11123,44 @@ function renderInsulationModal() {
  herdBtn.style.width = '100%';
  herdBtn.style.justifyContent = 'center';
  herdBtn.style.padding = '11px';
- herdBtn.textContent = state.boarsOutside ? '🏠 Загнать хряков в тёплый сарай' : '❄️ Выпустить хряков погулять (30 мин)';
+ if (state.boarsOutside) {
+ herdBtn.textContent = '🏠 Загнать хряков в тёплый сарай';
+ } else if (warmRem > 0) {
+ herdBtn.textContent = `🔥 Греются в сарае (${formatRealDuration(warmRem)})`;
+ herdBtn.disabled = true;
+ } else {
+ herdBtn.textContent = '❄️ Выпустить хряков погулять (30 мин)';
+ }
  herdBtn.onclick = () => {
  if (state.boarsOutside) {
+ const remWalk = getWalkRemainingMs();
  state.boarsOutside = false;
+ state.walkRemainingAtBarnEnterMs = remWalk;
+ state.barnEnterTimeMs = remWalk < WALK_MAX_DURATION_MS ? Date.now() : 0;
  state.walkStartTimeMs = 0;
+ const nextWarm = getBarnWarmupRemainingMs();
  SoundManager.oink(1.0);
- showPixelToast('🏠 Хряки загнаны в тёплый сарай и согреваются!', 'success', 'warehouse');
+ showPixelToast(
+ nextWarm > 0
+ ? `🏠 Хряки в сарае! Обогрев займёт ${formatRealDuration(nextWarm)}.`
+ : '🏠 Хряки загнаны в тёплый сарай!',
+ 'success',
+ 'warehouse'
+ );
  } else {
+ const curWarm = getBarnWarmupRemainingMs();
+ if (curWarm > 0) {
+ showPixelToast(`🔥 Хряки ещё греются в сарае (${formatRealDuration(curWarm)})!`, 'error', 'snowflake');
+ return;
+ }
  const curW = getCurrentAndForecastWeather().current;
  if ((state.yardSnow || 0) >= 45 || !curW.canWalkYard) {
  showPixelToast('❄️ Сначала расчистите двор или дождитесь ясной погоды!', 'error', 'snowflake');
  return;
  }
  state.boarsOutside = true;
+ state.walkRemainingAtBarnEnterMs = WALK_MAX_DURATION_MS;
+ state.barnEnterTimeMs = 0;
  state.walkStartTimeMs = Date.now();
  SoundManager.oink(1.15);
  showPixelToast('❄️ Хряки вышли на прогулку на 30 минут!', 'success', 'snowflake');
