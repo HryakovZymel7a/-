@@ -3707,6 +3707,8 @@ const camera = {
 
 const activePointers = new Map();
 
+let photoMode = false;
+
 let hudLayout = {
  safeTop: 12,
  coinPill: { x: 10, y: 12, w: 86, h: 36 },
@@ -3717,6 +3719,8 @@ let hudLayout = {
  zoomResetBtn: { x: 0, y: 0, w: 54, h: 28 },
  zoomInBtn: { x: 0, y: 0, w: 34, h: 28 },
  timeSpeedBtns: [],
+ photoModeBtn: { x: 0, y: 0, w: 122, h: 30 },
+ photoExitBtn: { x: 0, y: 0, w: 36, h: 36 },
  minimap: { x: 0, y: 12, w: 126, h: 94 },
  sunDialCard: { x: 10, y: 84, w: 196, h: 34 },
  insulationBtn: { x: 10, y: 122, w: 196, h: 34 },
@@ -3912,6 +3916,11 @@ function syncLocationNavStripState(now = performance.now()) {
  cachedNavBtns = locationNavStrip ? Array.from(locationNavStrip.querySelectorAll('.loc-nav-btn')) : [];
  }
  if (!locationNavStrip) return;
+ const desiredDisplay = photoMode ? 'none' : 'flex';
+ if (locationNavStrip.style.display !== desiredDisplay) {
+ locationNavStrip.style.display = desiredDisplay;
+ }
+ if (photoMode) return;
  if (now - lastNavSyncAt < 450) return;
  lastNavSyncAt = now;
 
@@ -3990,6 +3999,20 @@ function computeHudLayout() {
  w: tBtnW,
  h: 28
  }));
+
+ const camBarY = tBarY + 34;
+ hudLayout.photoModeBtn = {
+ x: hudLayout.minimap.x,
+ y: camBarY,
+ w: mmW,
+ h: 30
+ };
+ hudLayout.photoExitBtn = {
+ x: W - 46,
+ y: H - 46,
+ w: 36,
+ h: 36
+ };
 
  const pillsLeft = 10;
  const pillsRight = hudLayout.soundBtn.x - 6;
@@ -5860,7 +5883,8 @@ function drawPenAndBoars() {
  : `ПРОГУЛКА (${state.boars.length}/${getMaxHerdCapacity()}): ${formatRealDuration(walkRemMs)}`);
  drawOutlinedText(badgeLabel, x + w / 2, byBadge + badgeH / 2 + 1, 11.2, isFreezing ? '#ff8787' : (isWarmingUp ? '#ff9f43' : '#ffd541'), 'center', 2.2);
 
- // Кнопка на загоне: «Загнать в сарай» / «Выпустить гулять»
+ // Кнопка на загоне: «Загнать в сарай» / «Выпустить гулять» (скрывается в режиме съёмки)
+ if (!photoMode) {
  const hbRect = getHerdBarnWorldRect();
  if (state.boarsOutside) {
  drawCartoonButton(
@@ -5882,6 +5906,7 @@ function drawPenAndBoars() {
  ? `🔥 Греются (${formatRealDuration(warmupRemMs)})`
  : (canGoOut ? '❄️ Выпустить (30м)' : '❄️ Ждём погоду/уборку');
  drawOutlinedText(btnLabel, hbRect.x + hbRect.w / 2, hbRect.y + hbRect.h / 2 + 1, 10.8, '#ffffff', 'center', 2.6);
+ }
  }
 
  if (!boarsOutsideInYard) {
@@ -6009,7 +6034,7 @@ function drawPenAndBoars() {
  drawFenceHorizontal(x, y + h, w);
  }
 
- if (getTotalRations() > 0 && activeBoars.length > 0) {
+ if (!photoMode && getTotalRations() > 0 && activeBoars.length > 0) {
  const hungryCount = activeBoars.filter((b) => b.fullnessTimer <= 0).length;
  const fb = getFeedAllWorldRect();
  if (hungryCount > 0) {
@@ -6716,6 +6741,20 @@ function drawCloudsAndDayNight(now) {
  */
 function drawHUD(now) {
  drawWinterSnowfallOverlay(now);
+ syncLocationNavStripState(now);
+
+ if (photoMode) {
+ const ex = hudLayout.photoExitBtn;
+ const isExPressed = pressedHudKey === 'photoExit';
+ ctx.save();
+ ctx.globalAlpha = isExPressed ? 0.85 : 0.42;
+ drawCartoonButton(ctx, ex.x, ex.y, ex.w, ex.h, 0, '#5a3219', '#3d2110', isExPressed, 'square');
+ const eoff = isExPressed ? 2 : 0;
+ drawPhotoCameraIcon(ctx, ex.x + ex.w / 2 + eoff, ex.y + ex.h / 2 + eoff, true);
+ ctx.restore();
+ return;
+ }
+
  const cp = hudLayout.coinPill;
  drawStatPill(cp.x, cp.y, cp.w, cp.h, 'coin', Math.round(displayedCoins).toString(), '#f4dcb8', pillBounce.coin);
 
@@ -6797,7 +6836,14 @@ function drawHUD(now) {
  );
  });
 
- syncLocationNavStripState(now);
+ const pm = hudLayout.photoModeBtn;
+ if (pm) {
+ const pmPressed = pressedHudKey === 'photoMode';
+ drawCartoonButton(ctx, pm.x, pm.y, pm.w, pm.h, 0, '#3d6e8c', '#284b61', pmPressed, 'wide');
+ const pmOff = pmPressed ? 2 : 0;
+ drawPhotoCameraIcon(ctx, pm.x + 20 + pmOff, pm.y + pm.h / 2 + pmOff, false);
+ drawOutlinedText('Съёмка', pm.x + 35 + pmOff, pm.y + pm.h / 2 + 1 + pmOff, 12.0, '#fff6df', 'left', 1.8);
+ }
 
  drawMinimap();
  drawSunDialBadge();
@@ -7115,6 +7161,47 @@ function drawSoundSpeakerIcon(ctx, cx, cy, mode = 'all') {
  ctx.lineTo(13.2, -4.2);
  ctx.stroke();
  }
+ ctx.restore();
+}
+
+function drawPhotoCameraIcon(ctx, cx, cy, isRestore = false) {
+ ctx.save();
+ ctx.translate(cx, cy);
+ ctx.lineJoin = 'round';
+ ctx.lineCap = 'round';
+ ctx.strokeStyle = '#1a1a1a';
+ ctx.lineWidth = 2.0;
+
+ // Верхний выступ видоискателя
+ ctx.fillStyle = '#dfe6e9';
+ ctx.fillRect(-5, -8, 10, 4);
+ ctx.strokeRect(-5, -8, 10, 4);
+
+ // Корпус камеры
+ ctx.fillStyle = isRestore ? '#ffe066' : '#f8f9fa';
+ roundRect(ctx, -10, -5, 20, 13, 3);
+ ctx.fill();
+ ctx.stroke();
+
+ // Объектив
+ ctx.fillStyle = '#339af0';
+ ctx.beginPath();
+ ctx.arc(0, 1.5, 4.2, 0, Math.PI * 2);
+ ctx.fill();
+ ctx.stroke();
+
+ // Блик на линзе
+ ctx.fillStyle = '#ffffff';
+ ctx.beginPath();
+ ctx.arc(-1.4, 0.2, 1.3, 0, Math.PI * 2);
+ ctx.fill();
+
+ // Индикатор записи
+ ctx.fillStyle = isRestore ? '#51cf66' : '#ff4757';
+ ctx.beginPath();
+ ctx.arc(6.8, -2.2, 1.5, 0, Math.PI * 2);
+ ctx.fill();
+
  ctx.restore();
 }
 
@@ -7714,6 +7801,10 @@ function pointInRect(px, py, r) {
 }
 
 function isHudHit(sx, sy) {
+ if (photoMode) {
+ return pointInRect(sx, sy, hudLayout.photoExitBtn);
+ }
+ if (pointInRect(sx, sy, hudLayout.photoModeBtn)) return true;
  if (pointInRect(sx, sy, hudLayout.shopBtn)) return true;
  if (pointInRect(sx, sy, hudLayout.soundBtn)) return true;
  if (pointInRect(sx, sy, hudLayout.zoomOutBtn)) return true;
@@ -7797,7 +7888,14 @@ canvas.addEventListener('pointerdown', (e) => {
  camera.lastY = sy;
  camera.dragMoved = false;
 
- if (pointInRect(sx, sy, hudLayout.shopBtn)) pressedHudKey = 'shop';
+ if (photoMode) {
+ if (pointInRect(sx, sy, hudLayout.photoExitBtn)) {
+ pressedHudKey = 'photoExit';
+ return;
+ }
+ } else {
+ if (pointInRect(sx, sy, hudLayout.photoModeBtn)) pressedHudKey = 'photoMode';
+ else if (pointInRect(sx, sy, hudLayout.shopBtn)) pressedHudKey = 'shop';
  else if (pointInRect(sx, sy, hudLayout.soundBtn)) pressedHudKey = 'sound';
  else if (pointInRect(sx, sy, hudLayout.zoomOutBtn)) pressedHudKey = 'zoomOut';
  else if (pointInRect(sx, sy, hudLayout.zoomInBtn)) pressedHudKey = 'zoomIn';
@@ -7822,6 +7920,7 @@ canvas.addEventListener('pointerdown', (e) => {
  SoundManager.uiClick();
  jumpFromMinimap(sx, sy, true);
  return;
+ }
  }
 
  if (!isHudHit(sx, sy)) {
@@ -7992,6 +8091,49 @@ function performSnowShovel(targetArea = 'both') {
 }
 
 function handleSingleTap(sx, sy) {
+ if (photoMode) {
+ if (pointInRect(sx, sy, hudLayout.photoExitBtn)) {
+ photoMode = false;
+ lastNavSyncAt = 0;
+ syncLocationNavStripState(performance.now());
+ SoundManager.uiClick();
+ triggerHaptic('light');
+ return;
+ }
+ // В режиме съёмки можно погладить хряков для кадра, но окна и меню не открываются
+ const wxPhoto = sx / camera.zoom + camera.x;
+ const wyPhoto = sy / camera.zoom + camera.y;
+ if (areBoarsOutsideInYard()) {
+ const { x: px0, y: py0, w: pw, h: ph } = WORLD.penRect;
+ for (let i = activeBoars.length - 1; i >= 0; i--) {
+ const boar = activeBoars[i];
+ const bx = px0 + 56 + boar.x * (pw - 112);
+ const by = py0 + 56 + boar.y * (ph - 94);
+ if (Math.hypot(wxPhoto - bx, wyPhoto - by) <= 58 * boar.scale) {
+ boar.bounceTime = 1.0;
+ boar.heartsTime = 1.0;
+ boar.labelTimer = 2.5;
+ const pitchMap = { boar_classic: 1.05, boar_curly: 1.12, boar_apple: 1.2, boar_spotted: 0.95, boar_forest: 0.86, boar_black: 0.78 };
+ SoundManager.oink(pitchMap[boar.id] || 1.0);
+ triggerHaptic('light');
+ spawnParticles(bx, by - 26, 'heart', 3);
+ spawnDustPuff(bx, by + 26, 3);
+ return;
+ }
+ }
+ }
+ return;
+ }
+
+ if (pointInRect(sx, sy, hudLayout.photoModeBtn)) {
+ photoMode = true;
+ lastNavSyncAt = 0;
+ syncLocationNavStripState(performance.now());
+ SoundManager.uiClick();
+ triggerHaptic('medium');
+ return;
+ }
+
  if (pointInRect(sx, sy, hudLayout.shopBtn)) {
  shopBtnBounce = 1.0;
  triggerHaptic('medium');
