@@ -1348,7 +1348,7 @@ function triggerHaptic(type = 'light') {
 }
 
 /**
- * АУДИО-СИСТЕМА: ТОЛЬКО ЗВУКОВЫЕ ЭФФЕКТЫ (SFX) БЕЗ ФОНОВОЙ МУЗЫКИ
+ * АУДИО-СИСТЕМА: ЧЁТКИЕ SFX ДЛЯ ДИНАМИКА СМАРТФОНА И УЮТНАЯ ЗИМНЯЯ МУЗЫКА (WEB AUDIO API)
  */
 const SafeStorage = (() => {
  const mem = {};
@@ -1371,13 +1371,54 @@ const SafeStorage = (() => {
 })();
 
 const SoundManager = (() => {
- const MUTE_KEY = 'khryakograd_sfx_muted_v9';
- let isMuted = false;
+ const MODE_KEY = 'khryakograd_audio_mode_v1';
+ const LEGACY_MUTE_KEY = 'khryakograd_sfx_muted_v9';
+ const MODES = ['all', 'sfx', 'mute'];
+ const MODE_LABELS = {
+ all: '🔊 Музыка и звуки',
+ sfx: '🐷 Только звуки',
+ mute: '🔇 Без звука'
+ };
+
+ let audioMode = 'all';
  try {
- isMuted = SafeStorage.get(MUTE_KEY) === '1';
+ const savedMode = SafeStorage.get(MODE_KEY);
+ if (MODES.includes(savedMode)) {
+ audioMode = savedMode;
+ } else if (SafeStorage.get(LEGACY_MUTE_KEY) === '1') {
+ audioMode = 'mute';
+ }
  } catch (e) {}
 
  let audioCtx = null;
+ let isUnlocked = false;
+ let bgmTimerId = null;
+ let bgmMasterGain = null;
+ let bgmNextNoteTime = 0;
+ let bgmStepIndex = 0;
+
+ // Уютная зимняя мелодия в стиле музыкальной шкатулки / Stardew Valley (F major / D minor, 64 восьмых ноты)
+ const WINTER_BGM_STEP_SEC = 0.29;
+ const WINTER_BGM_MELODY = [
+ // Фраза 1 (Fmaj7 -> Em7)
+ [698.46, 2], [0, 1], [659.25, 1], [587.33, 2], [523.25, 2],
+ [440.00, 2], [523.25, 1], [587.33, 1], [659.25, 3], [0, 1],
+ // Фраза 2 (Dm7 -> Cmaj7)
+ [587.33, 2], [0, 1], [523.25, 1], [440.00, 2], [392.00, 2],
+ [349.23, 2], [392.00, 1], [440.00, 1], [523.25, 3], [0, 1],
+ // Фраза 3 (Bbmaj7 -> Am7)
+ [466.16, 2], [587.33, 1], [698.46, 1], [659.25, 2], [523.25, 2],
+ [440.00, 2], [523.25, 1], [659.25, 1], [587.33, 3], [0, 1],
+ // Фраза 4 (Gm7 -> Csus4 -> C -> F)
+ [392.00, 2], [466.16, 1], [587.33, 1], [523.25, 2], [440.00, 1], [392.00, 1],
+ [349.23, 3], [0, 1], [440.00, 2], [0, 2]
+ ];
+ const WINTER_BGM_BASS = [
+ [174.61, 4], [261.63, 4], [164.81, 4], [246.94, 4],
+ [146.83, 4], [220.00, 4], [130.81, 4], [196.00, 4],
+ [116.54, 4], [174.61, 4], [110.00, 4], [164.81, 4],
+ [98.00, 4],  [130.81, 4], [174.61, 4], [130.81, 4]
+ ];
 
  function ensureContext() {
  if (!audioCtx) {
@@ -1387,15 +1428,158 @@ const SoundManager = (() => {
  if (audioCtx && audioCtx.state === 'suspended') {
  audioCtx.resume().catch(() => {});
  }
+ if (audioCtx && !isUnlocked && audioCtx.state === 'running') {
+ isUnlocked = true;
+ try {
+ const buf = audioCtx.createBuffer(1, 1, audioCtx.sampleRate);
+ const src = audioCtx.createBufferSource();
+ src.buffer = buf;
+ src.connect(audioCtx.destination);
+ src.start(0);
+ } catch (e) {}
+ }
  return audioCtx;
  }
 
+ function scheduleMusicBoxNote(ctx, freq, time, durSec, peakVol = 0.055) {
+ if (!bgmMasterGain || freq <= 0) return;
+ // Основной мягкий голос музыкальной шкатулки (triangle)
+ const osc = ctx.createOscillator();
+ const gain = ctx.createGain();
+ osc.type = 'triangle';
+ osc.frequency.setValueAtTime(freq, time);
+
+ gain.gain.setValueAtTime(0.0001, time);
+ gain.gain.linearRampToValueAtTime(peakVol, time + 0.022);
+ gain.gain.exponentialRampToValueAtTime(0.0002, time + Math.max(0.18, durSec * 1.35));
+
+ osc.connect(gain);
+ gain.connect(bgmMasterGain);
+ osc.start(time);
+ osc.stop(time + Math.max(0.2, durSec * 1.4));
+
+ // Лёгкий хрустальный обертон (sine на октаву выше) для зимнего перезвона
+ const shimmerOsc = ctx.createOscillator();
+ const shimmerGain = ctx.createGain();
+ shimmerOsc.type = 'sine';
+ shimmerOsc.frequency.setValueAtTime(freq * 2, time);
+
+ shimmerGain.gain.setValueAtTime(0.0001, time);
+ shimmerGain.gain.linearRampToValueAtTime(peakVol * 0.24, time + 0.015);
+ shimmerGain.gain.exponentialRampToValueAtTime(0.0001, time + Math.min(0.45, durSec * 0.9));
+
+ shimmerOsc.connect(shimmerGain);
+ shimmerGain.connect(bgmMasterGain);
+ shimmerOsc.start(time);
+ shimmerOsc.stop(time + Math.min(0.5, durSec * 0.95));
+ }
+
+ function scheduleWarmBassNote(ctx, freq, time, durSec) {
+ if (!bgmMasterGain || freq <= 0) return;
+ const osc = ctx.createOscillator();
+ const gain = ctx.createGain();
+ osc.type = 'sine';
+ osc.frequency.setValueAtTime(freq, time);
+
+ gain.gain.setValueAtTime(0.0001, time);
+ gain.gain.linearRampToValueAtTime(0.026, time + 0.06);
+ gain.gain.exponentialRampToValueAtTime(0.0002, time + durSec * 1.05);
+
+ osc.connect(gain);
+ gain.connect(bgmMasterGain);
+ osc.start(time);
+ osc.stop(time + durSec * 1.1);
+ }
+
+ function tickWinterBgm() {
+ if (audioMode !== 'all' || document.hidden) return;
+ const ctx = ensureContext();
+ if (!ctx || ctx.state !== 'running') return;
+
+ if (!bgmMasterGain) {
+ bgmMasterGain = ctx.createGain();
+ bgmMasterGain.gain.setValueAtTime(1.0, ctx.currentTime);
+ bgmMasterGain.connect(ctx.destination);
+ }
+
+ const lookaheadSec = 0.35;
+ if (bgmNextNoteTime < ctx.currentTime) {
+ bgmNextNoteTime = ctx.currentTime + 0.04;
+ }
+
+ while (bgmNextNoteTime < ctx.currentTime + lookaheadSec) {
+ const mStep = bgmStepIndex % WINTER_BGM_MELODY.length;
+ const [mFreq, mBeats] = WINTER_BGM_MELODY[mStep];
+ const mDur = mBeats * WINTER_BGM_STEP_SEC;
+ if (mFreq > 0) {
+ scheduleMusicBoxNote(ctx, mFreq, bgmNextNoteTime, mDur, 0.055);
+ }
+
+ const bStep = bgmStepIndex % WINTER_BGM_BASS.length;
+ const [bFreq, bBeats] = WINTER_BGM_BASS[bStep];
+ const bDur = bBeats * WINTER_BGM_STEP_SEC;
+ if (bFreq > 0) {
+ scheduleWarmBassNote(ctx, bFreq, bgmNextNoteTime, bDur);
+ }
+
+ bgmNextNoteTime += mDur;
+ bgmStepIndex = (bgmStepIndex + 1) % WINTER_BGM_MELODY.length;
+ }
+ }
+
+ function startWinterBgm() {
+ if (audioMode !== 'all' || document.hidden) return;
+ const ctx = ensureContext();
+ if (!ctx) return;
+ if (bgmMasterGain && audioCtx) {
+ try {
+ bgmMasterGain.gain.cancelScheduledValues(audioCtx.currentTime);
+ bgmMasterGain.gain.setValueAtTime(1.0, audioCtx.currentTime);
+ } catch (e) {}
+ }
+ if (bgmTimerId !== null) return;
+ bgmNextNoteTime = ctx.currentTime + 0.05;
+ tickWinterBgm();
+ bgmTimerId = setInterval(tickWinterBgm, 120);
+ }
+
+ function stopWinterBgm() {
+ if (bgmTimerId !== null) {
+ clearInterval(bgmTimerId);
+ bgmTimerId = null;
+ }
+ if (bgmMasterGain && audioCtx) {
+ try {
+ const now = audioCtx.currentTime;
+ bgmMasterGain.gain.cancelScheduledValues(now);
+ bgmMasterGain.gain.setValueAtTime(bgmMasterGain.gain.value, now);
+ bgmMasterGain.gain.linearRampToValueAtTime(0.0001, now + 0.06);
+ } catch (e) {}
+ }
+ }
+
+ function handleFirstGestureUnlock() {
+ isUnlocked = true;
+ const ctx = ensureContext();
+ if (ctx && ctx.state === 'suspended') {
+ ctx.resume().then(() => {
+ if (audioMode === 'all' && !document.hidden) startWinterBgm();
+ }).catch(() => {});
+ } else if (audioMode === 'all' && !document.hidden) {
+ startWinterBgm();
+ }
+ }
+
  ['pointerdown', 'touchstart', 'keydown'].forEach((evt) => {
- window.addEventListener(evt, ensureContext, { passive: true });
+ window.addEventListener(evt, handleFirstGestureUnlock, { capture: true, passive: true });
  });
 
- function playTone({ freq = 440, endFreq = null, type = 'sine', duration = 0.12, vol = 0.18, delay = 0 }) {
- if (isMuted) return;
+ function canPlaySfx() {
+ return audioMode === 'all' || audioMode === 'sfx';
+ }
+
+ function playTone({ freq = 440, endFreq = null, type = 'sine', duration = 0.12, vol = 0.22, delay = 0 }) {
+ if (!canPlaySfx()) return;
  const ctx = ensureContext();
  if (!ctx) return;
  const now = ctx.currentTime + delay;
@@ -1415,8 +1599,8 @@ const SoundManager = (() => {
  osc.stop(now + duration + 0.01);
  }
 
- function playNoise({ duration = 0.08, vol = 0.12, filterFreq = 900, filterType = 'bandpass', delay = 0 }) {
- if (isMuted) return;
+ function playNoise({ duration = 0.10, vol = 0.24, filterFreq = 1100, filterType = 'bandpass', q = 1.6, delay = 0 }) {
+ if (!canPlaySfx()) return;
  const ctx = ensureContext();
  if (!ctx) return;
  const now = ctx.currentTime + delay;
@@ -1432,10 +1616,10 @@ const SoundManager = (() => {
  const filter = ctx.createBiquadFilter();
  filter.type = filterType;
  filter.frequency.setValueAtTime(filterFreq, now);
- filter.Q.setValueAtTime(1.6, now);
+ filter.Q.setValueAtTime(q, now);
 
  const gain = ctx.createGain();
- gain.gain.setValueAtTime(vol, now);
+ gain.gain.setValueAtTime(Math.max(0.001, vol), now);
  gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
 
  src.connect(filter);
@@ -1446,118 +1630,148 @@ const SoundManager = (() => {
  }
 
  return {
- isMuted() {
- return isMuted;
+ getMode() {
+ return audioMode;
  },
- toggleMute() {
- isMuted = !isMuted;
+ getModeLabel() {
+ return MODE_LABELS[audioMode] || MODE_LABELS.all;
+ },
+ isMuted() {
+ return audioMode === 'mute';
+ },
+ cycleMode() {
+ const nextIdx = (MODES.indexOf(audioMode) + 1) % MODES.length;
+ audioMode = MODES[nextIdx];
  try {
- SafeStorage.set(MUTE_KEY, isMuted ? '1' : '0');
+ SafeStorage.set(MODE_KEY, audioMode);
+ SafeStorage.set(LEGACY_MUTE_KEY, audioMode === 'mute' ? '1' : '0');
  } catch (e) {}
- if (!isMuted) {
+
+ if (audioMode === 'all') {
+ ensureContext();
+ startWinterBgm();
+ this.uiClick();
+ } else if (audioMode === 'sfx') {
+ stopWinterBgm();
  ensureContext();
  this.uiClick();
+ } else {
+ stopWinterBgm();
  }
- return isMuted;
+ return { mode: audioMode, label: MODE_LABELS[audioMode] };
+ },
+ toggleMute() {
+ return this.cycleMode().mode === 'mute';
+ },
+ onVisibilityChange(hidden) {
+ if (hidden) {
+ stopWinterBgm();
+ } else if (audioMode === 'all' && isUnlocked) {
+ startWinterBgm();
+ }
  },
  uiClick() {
- playTone({ freq: 640, endFreq: 390, type: 'triangle', duration: 0.055, vol: 0.15 });
+ playTone({ freq: 660, endFreq: 410, type: 'triangle', duration: 0.06, vol: 0.22 });
  },
  zoomStep(dir = 1) {
  playTone({
- freq: dir > 0 ? 440 : 540,
- endFreq: dir > 0 ? 640 : 350,
+ freq: dir > 0 ? 460 : 560,
+ endFreq: dir > 0 ? 680 : 370,
  type: 'sine',
- duration: 0.075,
- vol: 0.12
+ duration: 0.08,
+ vol: 0.18
  });
  },
- oink(pitchMult = 1.0) {
- if (isMuted) return;
+ oink(pitchMult = 1.0, delay = 0) {
+ if (!canPlaySfx()) return;
  const ctx = ensureContext();
  if (!ctx) return;
- const now = ctx.currentTime;
- const base = 145 * pitchMult;
+ const now = ctx.currentTime + delay;
+ // Базовая частота 230–340 Гц с двойным резонансным «хрюк-хрюк» (bandpass 650–850 Гц, Q=2.2, gain=0.52)
+ const base = (255 + Math.random() * 35) * pitchMult;
 
- [0, 0.11].forEach((offset, idx) => {
- const dur = idx === 0 ? 0.09 : 0.135;
+ [
+ { offset: 0, dur: 0.105, fStart: base * 0.92, fEnd: Math.min(340 * pitchMult, base * 1.22), formant: 720 * pitchMult },
+ { offset: 0.125, dur: 0.14, fStart: Math.min(340 * pitchMult, base * 1.08), fEnd: Math.max(230 * pitchMult, base * 0.88), formant: 810 * pitchMult }
+ ].forEach((grunt) => {
+ const t0 = now + grunt.offset;
  const osc = ctx.createOscillator();
  const filter = ctx.createBiquadFilter();
  const gain = ctx.createGain();
 
  osc.type = 'sawtooth';
- osc.frequency.setValueAtTime(base * (idx === 0 ? 0.92 : 1.05), now + offset);
- osc.frequency.exponentialRampToValueAtTime(base * (idx === 0 ? 1.26 : 0.76), now + offset + dur);
+ osc.frequency.setValueAtTime(grunt.fStart, t0);
+ osc.frequency.exponentialRampToValueAtTime(grunt.fEnd, t0 + grunt.dur);
 
  filter.type = 'bandpass';
- filter.frequency.setValueAtTime(530 * pitchMult, now + offset);
- filter.Q.setValueAtTime(3.2, now + offset);
+ filter.frequency.setValueAtTime(grunt.formant, t0);
+ filter.Q.setValueAtTime(2.2, t0);
 
- gain.gain.setValueAtTime(0.001, now + offset);
- gain.gain.linearRampToValueAtTime(0.19, now + offset + 0.02);
- gain.gain.exponentialRampToValueAtTime(0.001, now + offset + dur);
+ gain.gain.setValueAtTime(0.001, t0);
+ gain.gain.linearRampToValueAtTime(0.52, t0 + 0.018);
+ gain.gain.exponentialRampToValueAtTime(0.001, t0 + grunt.dur);
 
  osc.connect(filter);
  filter.connect(gain);
  gain.connect(ctx.destination);
- osc.start(now + offset);
- osc.stop(now + offset + dur + 0.01);
+ osc.start(t0);
+ osc.stop(t0 + grunt.dur + 0.015);
  });
  },
  crunch() {
- playNoise({ duration: 0.065, vol: 0.16, filterFreq: 1350, delay: 0 });
- playNoise({ duration: 0.075, vol: 0.18, filterFreq: 1100, delay: 0.08 });
- this.oink(1.12);
+ playNoise({ duration: 0.11, vol: 0.38, filterFreq: 1400, delay: 0 });
+ playNoise({ duration: 0.13, vol: 0.38, filterFreq: 1120, delay: 0.12 });
+ this.oink(1.12, 0.14);
  },
  plant() {
- playNoise({ duration: 0.075, vol: 0.13, filterFreq: 680, delay: 0 });
- playTone({ freq: 340, endFreq: 560, type: 'sine', duration: 0.09, vol: 0.15, delay: 0.02 });
+ playNoise({ duration: 0.09, vol: 0.22, filterFreq: 720, delay: 0 });
+ playTone({ freq: 360, endFreq: 590, type: 'sine', duration: 0.10, vol: 0.24, delay: 0.02 });
  },
  waterBoost() {
- playTone({ freq: 520, endFreq: 900, type: 'sine', duration: 0.095, vol: 0.14 });
+ playTone({ freq: 540, endFreq: 940, type: 'sine', duration: 0.10, vol: 0.22 });
  },
  harvest() {
- playTone({ freq: 523.25, type: 'triangle', duration: 0.09, vol: 0.16, delay: 0 });
- playTone({ freq: 659.25, type: 'triangle', duration: 0.09, vol: 0.16, delay: 0.06 });
- playTone({ freq: 783.99, type: 'triangle', duration: 0.14, vol: 0.18, delay: 0.12 });
+ playTone({ freq: 523.25, type: 'triangle', duration: 0.10, vol: 0.24, delay: 0 });
+ playTone({ freq: 659.25, type: 'triangle', duration: 0.10, vol: 0.24, delay: 0.06 });
+ playTone({ freq: 783.99, type: 'triangle', duration: 0.15, vol: 0.26, delay: 0.12 });
  },
  coin() {
- playTone({ freq: 987.77, type: 'sine', duration: 0.07, vol: 0.14, delay: 0 });
- playTone({ freq: 1318.51, type: 'sine', duration: 0.16, vol: 0.16, delay: 0.055 });
+ playTone({ freq: 987.77, type: 'sine', duration: 0.075, vol: 0.20, delay: 0 });
+ playTone({ freq: 1318.51, type: 'sine', duration: 0.16, vol: 0.22, delay: 0.055 });
  },
  purchase() {
- playTone({ freq: 523.25, type: 'triangle', duration: 0.1, vol: 0.18, delay: 0 });
- playTone({ freq: 659.25, type: 'triangle', duration: 0.1, vol: 0.18, delay: 0.08 });
- playTone({ freq: 783.99, type: 'triangle', duration: 0.1, vol: 0.18, delay: 0.16 });
- playTone({ freq: 1046.50, type: 'triangle', duration: 0.24, vol: 0.22, delay: 0.24 });
+ playTone({ freq: 523.25, type: 'triangle', duration: 0.10, vol: 0.25, delay: 0 });
+ playTone({ freq: 659.25, type: 'triangle', duration: 0.10, vol: 0.25, delay: 0.08 });
+ playTone({ freq: 783.99, type: 'triangle', duration: 0.10, vol: 0.25, delay: 0.16 });
+ playTone({ freq: 1046.50, type: 'triangle', duration: 0.24, vol: 0.28, delay: 0.24 });
  },
  marchStart() {
- playTone({ freq: 392.00, type: 'triangle', duration: 0.09, vol: 0.16, delay: 0 });
- playTone({ freq: 523.25, type: 'triangle', duration: 0.14, vol: 0.18, delay: 0.09 });
- this.oink(1.08);
+ playTone({ freq: 392.00, type: 'triangle', duration: 0.10, vol: 0.24, delay: 0 });
+ playTone({ freq: 523.25, type: 'triangle', duration: 0.14, vol: 0.26, delay: 0.09 });
+ this.oink(1.08, 0.12);
  },
  chop() {
- playNoise({ duration: 0.06, vol: 0.2, filterFreq: 620, delay: 0 });
- playTone({ freq: 210, endFreq: 95, type: 'triangle', duration: 0.09, vol: 0.22, delay: 0 });
- playTone({ freq: 340, endFreq: 240, type: 'sine', duration: 0.07, vol: 0.14, delay: 0.04 });
+ playNoise({ duration: 0.14, vol: 0.40, filterFreq: 660, delay: 0 });
+ playTone({ freq: 220, endFreq: 85, type: 'triangle', duration: 0.14, vol: 0.40, delay: 0 });
+ playTone({ freq: 350, endFreq: 210, type: 'sine', duration: 0.10, vol: 0.26, delay: 0.04 });
  },
  saw() {
- playNoise({ duration: 0.14, vol: 0.14, filterFreq: 1650, delay: 0 });
- playTone({ freq: 290, endFreq: 420, type: 'sawtooth', duration: 0.14, vol: 0.11, delay: 0 });
+ playNoise({ duration: 0.14, vol: 0.40, filterFreq: 1650, delay: 0 });
+ playTone({ freq: 290, endFreq: 420, type: 'sawtooth', duration: 0.14, vol: 0.40, delay: 0 });
  },
  discover() {
- playTone({ freq: 440, type: 'sine', duration: 0.1, vol: 0.18, delay: 0 });
- playTone({ freq: 554.37, type: 'sine', duration: 0.1, vol: 0.18, delay: 0.08 });
- playTone({ freq: 659.25, type: 'sine', duration: 0.12, vol: 0.18, delay: 0.16 });
- playTone({ freq: 880, type: 'sine', duration: 0.25, vol: 0.22, delay: 0.24 });
+ playTone({ freq: 440, type: 'sine', duration: 0.11, vol: 0.24, delay: 0 });
+ playTone({ freq: 554.37, type: 'sine', duration: 0.11, vol: 0.24, delay: 0.08 });
+ playTone({ freq: 659.25, type: 'sine', duration: 0.13, vol: 0.24, delay: 0.16 });
+ playTone({ freq: 880, type: 'sine', duration: 0.25, vol: 0.28, delay: 0.24 });
  },
  shovel() {
- playNoise({ duration: 0.09, vol: 0.18, filterFreq: 1450, filterType: 'bandpass', delay: 0 });
- playTone({ freq: 260, endFreq: 420, type: 'triangle', duration: 0.08, vol: 0.14, delay: 0.03 });
+ playNoise({ duration: 0.18, vol: 0.42, filterFreq: 1600, filterType: 'bandpass', delay: 0 });
+ playTone({ freq: 155, endFreq: 68, type: 'sine', duration: 0.09, vol: 0.34, delay: 0.14 });
  },
  iceCrack() {
- playNoise({ duration: 0.16, vol: 0.25, filterFreq: 2100, filterType: 'highpass', delay: 0 });
- playTone({ freq: 180, endFreq: 55, type: 'sawtooth', duration: 0.28, vol: 0.24, delay: 0.04 });
+ playNoise({ duration: 0.18, vol: 0.34, filterFreq: 2100, filterType: 'highpass', delay: 0 });
+ playTone({ freq: 185, endFreq: 55, type: 'sawtooth', duration: 0.28, vol: 0.32, delay: 0.04 });
  }
  };
 })();
@@ -3777,12 +3991,16 @@ function computeHudLayout() {
  h: 28
  }));
 
- const pillsAvailW = Math.max(180, hudLayout.soundBtn.x - 14);
- const pillGap = 4;
- const pillW = Math.min(104, Math.floor((pillsAvailW - pillGap * 2) / 3));
- hudLayout.coinPill = { x: 10, y: safeTop, w: pillW, h: 36 };
- hudLayout.foodPill = { x: 10 + pillW + pillGap, y: safeTop, w: pillW, h: 36 };
- hudLayout.logPill = { x: 10 + (pillW + pillGap) * 2, y: safeTop, w: pillW, h: 36 };
+ const pillsLeft = 10;
+ const pillsRight = hudLayout.soundBtn.x - 6;
+ const pillsAvailW = Math.max(162, pillsRight - pillsLeft);
+ const pillGap = 3;
+ const usablePillsW = pillsAvailW - pillGap * 2;
+ const coinPillW = Math.min(122, Math.max(70, Math.round(usablePillsW * 0.44)));
+ const sidePillW = Math.min(92, Math.max(44, Math.floor((usablePillsW - coinPillW) / 2)));
+ hudLayout.coinPill = { x: pillsLeft, y: safeTop, w: coinPillW, h: 36 };
+ hudLayout.foodPill = { x: pillsLeft + coinPillW + pillGap, y: safeTop, w: sidePillW, h: 36 };
+ hudLayout.logPill = { x: pillsLeft + coinPillW + pillGap + sidePillW + pillGap, y: safeTop, w: sidePillW, h: 36 };
 
  const navY = safeTop + 42;
  const navItems = [
@@ -6508,7 +6726,9 @@ function drawHUD(now) {
  drawStatPill(lp.x, lp.y, lp.w, lp.h, 'log', `${state.logs}`, '#f4dcb8', pillBounce.log);
 
  const snd = hudLayout.soundBtn;
- const muted = SoundManager.isMuted();
+ const audioMode = SoundManager.getMode();
+ const sndTopCol = audioMode === 'mute' ? '#7d6b5d' : (audioMode === 'sfx' ? '#3d6e8c' : '#578a39');
+ const sndBotCol = audioMode === 'mute' ? '#5e4f44' : (audioMode === 'sfx' ? '#284b61' : '#3f6927');
  drawCartoonButton(
  ctx,
  snd.x,
@@ -6516,15 +6736,15 @@ function drawHUD(now) {
  snd.w,
  snd.h,
  0,
- muted ? '#7d6b5d' : '#578a39',
- muted ? '#5e4f44' : '#3f6927',
+ sndTopCol,
+ sndBotCol,
  pressedHudKey === 'sound'
  );
  drawSoundSpeakerIcon(
  ctx,
  snd.x + snd.w / 2 + (pressedHudKey === 'sound' ? 2 : 0),
  snd.y + snd.h / 2 + (pressedHudKey === 'sound' ? 2 : 0),
- muted
+ audioMode
  );
 
  const zOut = hudLayout.zoomOutBtn;
@@ -6816,12 +7036,30 @@ function drawStatPill(x, y, w, h, iconKey, text, bg, bounceVal = 0) {
    ctx.fillRect(rx, ry, rw, rh);
  }
 
- drawCartoonIcon(ctx, iconKey, rx + 18, ry + rh / 2, 21);
- drawOutlinedText(text, rx + 34, ry + rh / 2 + 1, 14.5, '#ffd541', 'left', 1.5);
+ ctx.beginPath();
+ ctx.rect(rx + 3, ry + 3, Math.max(4, rw - 6), Math.max(4, rh - 6));
+ ctx.clip();
+
+ const iconX = rx + 15;
+ const textX = rx + 27;
+ const maxTextW = Math.max(12, rw - 31);
+ drawCartoonIcon(ctx, iconKey, iconX, ry + rh / 2, 19);
+
+ let fontSize = 14.0;
+ while (fontSize > 9.5) {
+   const pxSize = Math.max(10, Math.round(fontSize * 1.08));
+   ctx.font = `700 ${pxSize}px 'Rubik', system-ui, -apple-system, sans-serif`;
+   _lastCanvasFont = ctx.font;
+   if (ctx.measureText(text).width <= maxTextW) break;
+   fontSize -= 0.7;
+ }
+
+ drawOutlinedText(text, textX, ry + rh / 2 + 1, fontSize, '#ffd541', 'left', 1.5);
  ctx.restore();
 }
 
-function drawSoundSpeakerIcon(ctx, cx, cy, muted) {
+function drawSoundSpeakerIcon(ctx, cx, cy, mode = 'all') {
+ const muted = mode === 'mute' || mode === true;
  ctx.save();
  ctx.translate(cx, cy);
  ctx.lineJoin = 'round';
@@ -6831,12 +7069,12 @@ function drawSoundSpeakerIcon(ctx, cx, cy, muted) {
 
  ctx.fillStyle = '#ffffff';
  ctx.beginPath();
- ctx.moveTo(-9, -4);
- ctx.lineTo(-4, -4);
- ctx.lineTo(2, -9);
- ctx.lineTo(2, 9);
- ctx.lineTo(-4, 4);
- ctx.lineTo(-9, 4);
+ ctx.moveTo(-10, -4);
+ ctx.lineTo(-5, -4);
+ ctx.lineTo(1, -9);
+ ctx.lineTo(1, 9);
+ ctx.lineTo(-5, 4);
+ ctx.lineTo(-10, 4);
  ctx.closePath();
  ctx.fill();
  ctx.stroke();
@@ -6845,19 +7083,36 @@ function drawSoundSpeakerIcon(ctx, cx, cy, muted) {
  ctx.strokeStyle = '#ff4757';
  ctx.lineWidth = 2.6;
  ctx.beginPath();
- ctx.moveTo(5, -4);
- ctx.lineTo(11, 4);
- ctx.moveTo(11, -4);
- ctx.lineTo(5, 4);
+ ctx.moveTo(4, -4);
+ ctx.lineTo(10, 4);
+ ctx.moveTo(10, -4);
+ ctx.lineTo(4, 4);
  ctx.stroke();
- } else {
- ctx.strokeStyle = '#1a1a1a';
+ } else if (mode === 'sfx') {
+ ctx.strokeStyle = '#74c0fc';
  ctx.lineWidth = 2.2;
  ctx.beginPath();
- ctx.arc(3, 0, 4.5, -0.75, 0.75);
+ ctx.arc(2, 0, 4.5, -0.75, 0.75);
  ctx.stroke();
  ctx.beginPath();
- ctx.arc(3, 0, 8, -0.75, 0.75);
+ ctx.arc(2, 0, 8, -0.75, 0.75);
+ ctx.stroke();
+ } else {
+ // Режим 'all': волны звука + золотая нотка музыки
+ ctx.strokeStyle = '#ffd541';
+ ctx.lineWidth = 2.1;
+ ctx.beginPath();
+ ctx.arc(2, 0, 4.4, -0.75, 0.75);
+ ctx.stroke();
+
+ ctx.fillStyle = '#ffd541';
+ ctx.beginPath();
+ ctx.arc(8.5, 4.5, 2.3, 0, Math.PI * 2);
+ ctx.fill();
+ ctx.beginPath();
+ ctx.moveTo(10.3, 4.5);
+ ctx.lineTo(10.3, -5.5);
+ ctx.lineTo(13.2, -4.2);
  ctx.stroke();
  }
  ctx.restore();
@@ -7373,6 +7628,7 @@ function gameLoop(now) {
 }
 
 document.addEventListener('visibilitychange', () => {
+ SoundManager.onVisibilityChange(document.hidden);
  if (document.hidden) {
  flushSave();
  } else {
@@ -7745,8 +8001,18 @@ function handleSingleTap(sx, sy) {
  }
 
  if (pointInRect(sx, sy, hudLayout.soundBtn)) {
- SoundManager.toggleMute();
+ const res = SoundManager.cycleMode();
  triggerHaptic('light');
+ const toastKind = res.mode === 'mute' ? 'error' : 'success';
+ const toastIcon = res.mode === 'all' ? 'star' : (res.mode === 'sfx' ? 'feed_all' : 'flag');
+ const container = document.getElementById('pixelToastContainer');
+ if (container) {
+ Array.from(container.querySelectorAll('[data-sound-toast="1"]')).forEach((el) => el.remove());
+ }
+ showPixelToast(res.label, toastKind, toastIcon, 2200);
+ if (container && container.lastElementChild) {
+ container.lastElementChild.dataset.soundToast = '1';
+ }
  return;
  }
 
